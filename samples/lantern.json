@@ -1,0 +1,11 @@
+{
+  "sheet_id": "lantern",
+  "nodes": [0, 1, 2],
+  "frame": 0,
+  "centers": {"莲心": 1},
+  "bridges": [
+    {"id": "x", "ends": [0, 1]},
+    {"id": "y", "ends": [0, 1]},
+    {"id": "z", "ends": [0, 2]}
+  ]
+}
