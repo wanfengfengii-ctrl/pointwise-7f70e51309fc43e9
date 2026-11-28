@@ -196,6 +196,19 @@ class Scenario:
     def offer(self, desk: str, bridge: str, classroom: str = 'lesson') -> dict:
         return self.command('offer', classroom=classroom, desk=desk, bridge=bridge)
 
+    def menu(self, request: dict, classroom: str = 'lesson') -> dict:
+        return self.command('menu', classroom=classroom, request=request)
+
+    def menu_desk(self, offered_menu: dict, desk: str) -> dict:
+        return offered_menu['menus'][desk]
+
+    def submit_value(self, form: NativeForm, choice_value: str) -> dict:
+        body = urlencode((*form.fields, ('choice', choice_value))).encode('ascii')
+        return desk_state(self.page(form.address, body))
+
+    def submit_menu(self, form: NativeForm, bridge: str) -> dict:
+        return self.submit_value(form, f'cut:{bridge}')
+
     def reconcile(self, offered: dict) -> dict:
         original = offered['offer']
         return self.command('reconcile', classroom=original['classroom_id'], desk=original['desk_id'],
@@ -255,6 +268,84 @@ def emit(case_id, inputs, expected, actual, downstream_expected, downstream_actu
     }, ensure_ascii=False, sort_keys=True))
 
 
+def run_menu_demo() -> None:
+    """任选剪单完整课堂：签发、409、两桌独立选剪、迟报欠单、核回、重开固定、按图号领取。"""
+    from samples.menu_requests import LANTERN as LANTERN_MENU
+    with Scenario() as lesson:
+        lesson.prepare()
+        offered = lesson.menu(LANTERN_MENU)
+        assert offered['status'] == 'offered', offered
+        menu_a = offered['menus']['A']
+        menu_b = offered['menus']['B']
+        print('菜单签出：甲', menu_a['options'], '乙', menu_b['options'],
+              '保底：甲 x、乙 z 均保留')
+
+        # 首次向甲单提交菜单外的 z，返回 409，原单仍可办理。
+        outside = (f"classroom=lesson&desk=A&action={menu_a['action_id']}&choice=cut:z").encode()
+        code, _ = lesson.http(menu_a['desk_url'], outside)
+        assert code == 409, code
+        print('甲单首次选菜单外的 z -> HTTP', code, '（原单仍可办理）')
+
+        # 乙先剪 z，无须等甲；甲随后用原页剪 y。
+        cut_b = lesson.submit_menu(lesson.claim({'desk_url': menu_b['desk_url']}), 'z')
+        form_a = lesson.claim({'desk_url': menu_a['desk_url']})
+        held = {'offer': {'classroom_id': 'lesson', 'desk_id': 'A',
+                          'action_id': menu_a['action_id']}}
+        lesson.hold_report(held)
+        cut_a = lesson.submit_menu(form_a, 'y')
+        print('两桌实际选剪：甲', cut_a['bridge'], '乙', cut_b['bridge'], '（办理无先后要求）')
+
+        # 甲回报暂扣：核实为待查，普通剪 x 须待查，签图列甲单原号。
+        unknown = lesson.command('reconcile', classroom='lesson', desk='A',
+                                 action=menu_a['action_id'])
+        ordinary_x = lesson.offer('B', 'x')
+        unfinished = lesson.finish('menu-demo')
+        assert unknown['status'] == 'pending'
+        assert ordinary_x['status'] == 'pending'
+        assert unfinished['status'] == 'pending' and menu_a['action_id'] in unfinished['pending']
+        print('迟报期间：甲单核实', unknown['status'], '；普通剪 x', ordinary_x['status'],
+              '；签图欠单原号', unfinished['pending'])
+
+        # 恢复回报，核实甲实剪 y；普通剪 x 按已核实剪痕拒办。
+        lesson.release_report(held)
+        verified = lesson.command('reconcile', classroom='lesson', desk='A',
+                                  action=menu_a['action_id'])
+        lesson.command('reconcile', classroom='lesson', desk='B', action=menu_b['action_id'])
+        blocked_x = lesson.offer('B', 'x')
+        assert verified['status'] == 'cut' and verified['bridge_id'] == 'y'
+        assert blocked_x['status'] == 'blocked'
+        print('核回后：甲单实剪', verified['bridge_id'], '；普通剪 x ->', blocked_x['status'])
+
+        # 服务重开，甲用旧页改投 x，仍看到 y 的首张收据。
+        lesson.reopen()
+        replay = lesson.submit_menu(form_a, 'x')
+        assert replay == cut_a and replay['receipt'] == cut_a['receipt']
+        print('重开后甲旧页改投 x，仍领原终局：', replay['status'], replay['bridge'],
+              replay['receipt'])
+
+        # 签图只含实际剪痕 y、z 及两份对应收据，按原图号重领相同内容。
+        signed = lesson.finish('menu-demo')
+        assert signed['status'] == 'signed'
+        diagram = signed['diagram']
+        reread = lesson.command('read-review', review='menu-demo')['diagram']
+        assert reread == diagram
+        receipts = [(r['desk_id'], r['bridge_id'], r['receipt_id']) for r in diagram['receipts']]
+        assert tuple(diagram['cut_bridges']) == ('y', 'z')
+        assert sorted(receipts) == [('A', 'y', cut_a['receipt']), ('B', 'z', cut_b['receipt'])]
+        print('签图剪痕', list(diagram['cut_bridges']), '收据', receipts)
+        print('按原图号 menu-demo 重领内容一致：', reread['review_id'] == 'menu-demo')
+        emit('v9',
+             {'sheet': sample(), 'menu': LANTERN_MENU,
+              'sequence': ['409 选 z', '乙剪 z', '甲剪 y（回报暂扣）', '核回', '重开改投', '签图']},
+             {'conflict': 409, 'cuts': ['y', 'z']},
+             {'conflict': code, 'cuts': list(diagram['cut_bridges'])},
+             {'receipts': [('A', 'y'), ('B', 'z')]},
+             {'receipts': [(r[0], r[1]) for r in receipts]},
+             ['teacher/menu.py', 'desk/forms.py', 'desk/pages.py', 'teacher/reconcile.py',
+              'review/diagram.py'],
+             '菜单外首剪 409 不动原单；迟报只留待查，核回后图仅记实际剪痕与原收据。')
+
+
 def main() -> int:
     with Scenario() as lesson:
         lesson.prepare()
@@ -281,6 +372,7 @@ def main() -> int:
              ['teacher/clearance.py', 'desk/decisions.py', 'teacher/reconcile.py', 'review/diagram.py'],
              'x、y 任留一条即有支撑，z 只连无花心节点。按网页首执核对教师回执。')
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    run_menu_demo()
     return 0
 
 

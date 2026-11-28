@@ -5,7 +5,12 @@ from brief.repository import get_published_brief
 from pattern.connectivity import measure_support
 from pattern.repository import get_sheet
 from teacher.classroom import get_classroom
-from teacher.ledger import Offer, list_classroom_offers, store_offer
+from teacher.ledger import (
+    Offer,
+    list_classroom_offers,
+    list_menu_options,
+    store_offer,
+)
 
 
 @dataclass(frozen=True)
@@ -14,6 +19,19 @@ class ClearanceDecision:
     reason: str
     offer: Offer | None = None
     detached: tuple[str, ...] = ()
+
+
+def pending_possibilities(offers: tuple[Offer, ...], db: sqlite3.Connection) -> set[str]:
+    """待核原单仍可能兑现的全部纸桥：普通单记其桥，菜单单记每个选项。"""
+    possible: set[str] = set()
+    for offer in offers:
+        if offer.status != 'pending':
+            continue
+        if offer.is_menu:
+            possible.update(list_menu_options(db, offer.action_id))
+        elif offer.bridge_id is not None:
+            possible.add(offer.bridge_id)
+    return possible
 
 
 def issue_offer(db: sqlite3.Connection, classroom_id: str, desk_id: str,
@@ -31,7 +49,7 @@ def issue_offer(db: sqlite3.Connection, classroom_id: str, desk_id: str,
         sheet.bridge(bridge_id)
         offers = list_classroom_offers(db, classroom_id)
         cut = {offer.bridge_id for offer in offers if offer.status == 'cut'}
-        possible = {offer.bridge_id for offer in offers if offer.status == 'pending'}
+        possible = pending_possibilities(offers, db)
         if bridge_id in cut:
             return ClearanceDecision('blocked', '该纸桥已经实剪')
 

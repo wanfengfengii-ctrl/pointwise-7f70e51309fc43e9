@@ -15,7 +15,7 @@ from brief.pages import render_brief_page
 from brief.publish import publish_brief
 from brief.repository import initialize_brief_store
 from desk.decisions import CutReceipt, DeskOutcome, initialize_desk_results, read_desk_outcome
-from desk.forms import desk_url, parse_desk_address
+from desk.forms import MenuChoiceConflict, desk_url, parse_desk_address
 from desk.pages import handle_desk_post, render_desk_page
 from pattern.connectivity import measure_support
 from pattern.repository import initialize_pattern_store, load_sheet
@@ -24,6 +24,7 @@ from review.pages import render_review_page
 from teacher.classroom import bind_classroom, initialize_classrooms
 from teacher.clearance import issue_offer
 from teacher.ledger import initialize_offer_ledger
+from teacher.menu import issue_menu
 from teacher.reconcile import OutcomeReader, reconcile_offer
 
 
@@ -61,6 +62,19 @@ def run_teacher_command(db: sqlite3.Connection, command: str, *,
         if result.offer is not None:
             offer = result.offer
             response['desk_url'] = desk_url(offer.classroom_id, offer.desk_id, offer.action_id)
+        return response
+    if command == 'menu':
+        decision = issue_menu(db, values['classroom'], values['request'])
+        response = asdict(decision)
+        if decision.menus is not None:
+            response['menus'] = {}
+            for desk_id, offer in decision.menus.items():
+                from teacher.menu import menu_options_for
+                response['menus'][desk_id] = {
+                    'action_id': offer.action_id,
+                    'options': list(menu_options_for(db, offer)),
+                    'desk_url': desk_url(offer.classroom_id, offer.desk_id, offer.action_id),
+                }
         return response
     if command == 'reconcile':
         return asdict(reconcile_offer(db, values['classroom'], values['desk'], values['action'], reader))
@@ -180,6 +194,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 page = handle_desk_post(db, *identity, body)
         except LookupError as error:
             self._error_page(404, error)
+        except MenuChoiceConflict as error:
+            self._error_page(409, error)
         except ValueError as error:
             self._error_page(400, error)
         except sqlite3.OperationalError:
@@ -219,6 +235,9 @@ def _parser() -> argparse.ArgumentParser:
     offer.add_argument('classroom')
     offer.add_argument('desk', choices=('A', 'B'))
     offer.add_argument('bridge')
+    menu = commands.add_parser('menu', help='为两桌签一对任选剪单')
+    menu.add_argument('classroom')
+    menu.add_argument('file', type=Path)
     reconcile = commands.add_parser('reconcile', help='核实桌端原动作')
     reconcile.add_argument('classroom')
     reconcile.add_argument('desk', choices=('A', 'B'))
@@ -249,8 +268,11 @@ def main(argv: list[str] | None = None) -> int:
             result = {'status': 'initialized'}
         else:
             if 'file' in values:
-                field = 'template' if command == 'load' else 'steps'
-                values[field] = json.loads(values.pop('file').read_text(encoding='utf-8'))
+                if command == 'menu':
+                    values['request'] = json.loads(values.pop('file').read_text(encoding='utf-8'))
+                else:
+                    field = 'template' if command == 'load' else 'steps'
+                    values[field] = json.loads(values.pop('file').read_text(encoding='utf-8'))
             reader = remote_outcome_reader(desk_base) if desk_base else None
             with closing(open_database(path)) as db:
                 result = run_teacher_command(db, command, reader=reader, **values)
